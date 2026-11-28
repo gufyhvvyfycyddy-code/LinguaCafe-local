@@ -192,31 +192,24 @@ class ImportService {
 
     private function fallbackEnglishChunks(string $text, int $chunkSize): array
     {
-        $normalized = preg_replace("/\r\n|\r|\n/", " ", $text);
-        $normalized = preg_replace('/\s+/', ' ', trim((string) $normalized));
+        $normalized = trim(str_replace(["\r\n", "\r"], "\n", $text));
 
         if ($normalized === '') {
             throw new \Exception('没有可导入的英文文本。');
         }
 
-        preg_match_all('/[^.!?]+[.!?]?/u', $normalized, $matches);
-        $sentences = array_values(array_filter(array_map('trim', $matches[0] ?? [])));
-
-        if (count($sentences) === 0) {
-            $sentences = [$normalized];
-        }
+        // Keep sentence separators in the source so chunking cannot flatten paragraphs
+        // or invent spaces inside punctuation, numbers, and quoted text.
+        $sentences = preg_split('/(?<=[.!?])(?=\s)|(?<=[.!?]["\'”’])(?=\s)/u', $normalized, -1, PREG_SPLIT_NO_EMPTY) ?: [$normalized];
 
         $chunks = [];
         foreach ($sentences as $sentence) {
-            if ($sentence === '') {
-                continue;
-            }
-
-            $candidate = count($chunks) ? trim($chunks[count($chunks) - 1] . ' ' . $sentence) : $sentence;
-            if (count($chunks) === 0 || mb_strlen($candidate) > $chunkSize) {
+            $lastIndex = count($chunks) - 1;
+            $candidate = $lastIndex >= 0 ? $chunks[$lastIndex] . $sentence : $sentence;
+            if ($lastIndex < 0 || mb_strlen($candidate) > $chunkSize) {
                 $chunks[] = $sentence;
             } else {
-                $chunks[count($chunks) - 1] = $candidate;
+                $chunks[$lastIndex] = $candidate;
             }
         }
 

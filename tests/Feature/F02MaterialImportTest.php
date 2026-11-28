@@ -118,6 +118,49 @@ class F02MaterialImportTest extends TestCase
         Queue::assertNothingPushed();
     }
 
+    public function test_english_fallback_preserves_line_breaks_and_original_punctuation(): void
+    {
+        Queue::fake();
+        Http::fake(['*/tokenizer/import-text' => Http::response(null, 503)]);
+        $user = $this->user();
+        $text = "The first paragraph says, \"Really?!\"\r\n\r\nThe second continues: 3.14 is a value.\rA single new line.";
+        $expected = str_replace(["\r\n", "\r"], "\n", $text);
+
+        $this->actingAs($user)->post('/import', $this->payload(['importText' => $text]))
+            ->assertOk()->assertJsonPath('processing_mode', 'fallback');
+
+        $chapter = Chapter::query()->where('user_id', $user->id)->sole();
+        $this->assertSame($expected, $chapter->raw_text);
+        $this->assertSame('fallback', $chapter->processing_mode);
+        Queue::assertPushed(ProcessChapter::class, 1);
+    }
+
+    public function test_english_fallback_keeps_all_text_when_split_into_chapters(): void
+    {
+        Queue::fake();
+        Http::fake(['*/tokenizer/import-text' => Http::response(null, 503)]);
+        $user = $this->user();
+        $first = str_repeat('A word ', 17).'ends.';
+        $second = str_repeat('A phrase ', 14).'ends.';
+        $third = str_repeat('A long word ', 21).'ends.';
+
+        $text = $first."\n\n".$second."\n".$third;
+        $this->actingAs($user)->post('/import', $this->payload([
+            'importText' => $text,
+            'maximumCharactersPerChapter' => 200,
+        ]))->assertOk()->assertJsonPath('processing_mode', 'fallback');
+
+        $chapters = Chapter::query()->where('user_id', $user->id)->orderBy('id')->get();
+        $this->assertCount(3, $chapters);
+        $this->assertSame($text, $chapters->pluck('raw_text')->implode(''));
+        $this->assertSame('Passage 1 1', $chapters[0]->name);
+        $this->assertSame('Passage 1 3', $chapters[2]->name);
+        $this->assertLessThanOrEqual(200, mb_strlen($chapters[0]->raw_text));
+        $this->assertLessThanOrEqual(200, mb_strlen($chapters[1]->raw_text));
+        $this->assertGreaterThan(200, mb_strlen($chapters[2]->raw_text));
+        Queue::assertPushed(ProcessChapter::class, 3);
+    }
+
     private function payload(array $overrides = []): array
     {
         return array_merge([
