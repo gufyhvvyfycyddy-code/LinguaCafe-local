@@ -4,7 +4,7 @@ Text Reader Smoke Guard
 Zero-dependency browser smoke tests for reading page core behaviors.
 
 Usage:
-    python tools/smoke/text_reader_smoke_guard.py [--auth AUTH_FILE] [--base-url URL] [--chapter-id N]
+    python tools/smoke/text_reader_smoke_guard.py [--auth AUTH_FILE] [--base-url URL] [--chapter-id N] [--screenshot-dir DIR] [--local-only]
 
     --auth AUTH_FILE  Optional: path to Playwright storage state JSON file
                       (pre-saved session cookie). Use this to skip manual login.
@@ -33,9 +33,12 @@ import os
 import sys
 import json
 import argparse
+import re
+from urllib.parse import parse_qs, urlsplit
 
 SCREENSHOT_DIR = r"D:\Document\lingl\text-reader-smoke-guard-screenshots"
 DEFAULT_BASE_URL = "http://localhost:8000"
+EXPECTED_AI_MEANING = "实质性的"
 
 results = {"pass": [], "fail": [], "skip": []}
 
@@ -46,6 +49,17 @@ def report(name, passed, detail=""):
     else:
         results["fail"].append((name, detail))
         print(f"  [FAIL] {name} — {detail}")
+
+def vocab_suggestion_rows(page):
+    """Find successful, visible vocabulary suggestions, not status/phrase rows."""
+    return page.locator("#vocab-side-box .ai-suggestion-rows .ai-row:visible").filter(
+        has=page.locator(".ai-tag:visible").filter(has_text=re.compile(r"^\s*AI\s*$"))
+    ).filter(
+        has=page.locator(".ai-text:visible").filter(
+            has_text=re.compile(r"^\s*" + re.escape(EXPECTED_AI_MEANING) + r"\s*$")
+        )
+    )
+
 
 def ensure_dir():
     os.makedirs(SCREENSHOT_DIR, exist_ok=True)
@@ -70,16 +84,20 @@ except ImportError:
 # ----------------------------------------------------------------
 # 2.  Run smoke
 # ----------------------------------------------------------------
-ensure_dir()
-
 # Parse arguments
 parser = argparse.ArgumentParser(description="Text Reader Smoke Guard")
 parser.add_argument("--auth", type=str, default=None, help="Path to Playwright storage state JSON file")
 parser.add_argument("--base-url", type=str, default=DEFAULT_BASE_URL, help="Base URL of the dev server (default: http://localhost:8000)")
 parser.add_argument("--chapter-id", type=int, default=5, help="Chapter id to open on the reader page (default: 5). Pick a chapter the logged-in user actually owns; do NOT modify DB ownership to make chapter 5 accessible.")
+parser.add_argument("--screenshot-dir", default=SCREENSHOT_DIR, help="Directory for smoke screenshots (use a run-owned directory for isolated acceptance)")
+parser.add_argument("--local-only", action="store_true", help="For isolated acceptance, block browser requests outside the exact base URL origin")
 args = parser.parse_args()
-
 base_url = args.base_url.rstrip("/")
+origin = urlsplit(base_url)
+if args.local_only and origin.hostname not in ("localhost", "127.0.0.1", "127.0.0.2", "::1"):
+    parser.error("--local-only requires a loopback base URL")
+SCREENSHOT_DIR = args.screenshot_dir
+ensure_dir()
 chapter_url = f"{base_url}/chapters/read/{args.chapter_id}"
 print(f"  Base URL: {base_url}")
 print(f"  Chapter URL: {chapter_url}")
@@ -90,19 +108,35 @@ with sync_playwright() as p:
     context_args = {"viewport": {"width": 1920, "height": 900}}
     if args.auth:
         context_args["storage_state"] = args.auth
+    if args.local_only:
+        context_args["service_workers"] = "block"
     context = browser.new_context(**context_args)
+    if args.local_only:
+        def restrict_origin(route):
+            target = urlsplit(route.request.url)
+            if (target.scheme, target.netloc) == (origin.scheme, origin.netloc):
+                route.continue_()
+            else:
+                route.abort()
+        context.route("**/*", restrict_origin)
     page = context.new_page()
 
     # Track network requests for guard assertions
-    captured = {"ai_lookup_url": None, "senses_manual_posted": False}
+    captured = {"ai_lookup_url": None, "ai_lookup_status": None, "senses_manual_posted": False}
 
     def on_request(request):
         if "/chapters/ai-assist/lookup/" in request.url:
             captured["ai_lookup_url"] = request.url
+            captured["ai_lookup_status"] = None
         if request.method == "POST" and "/senses/manual" in request.url:
             captured["senses_manual_posted"] = True
 
+    def on_response(response):
+        if response.url == captured["ai_lookup_url"]:
+            captured["ai_lookup_status"] = response.status
+
     page.on("request", on_request)
+    page.on("response", on_response)
 
     # ------------------------------------------------------------
     # Step A: Navigate and check login
@@ -153,6 +187,8 @@ with sync_playwright() as p:
     """)
 
     if click_result.get("found"):
+        captured["ai_lookup_url"] = None
+        captured["ai_lookup_status"] = None
         page.mouse.click(click_result["x"], click_result["y"])
         page.wait_for_timeout(3000)
         take_screenshot(page, "01-substantive-clicked.png")
@@ -232,17 +268,21 @@ with sync_playwright() as p:
     # ------------------------------------------------------------
     print("\n=== Step E: AI lookup URL (P0.3) ===")
     ai_lookup_url = captured["ai_lookup_url"]
-    senses_manual_posted = captured["senses_manual_posted"]
     if ai_lookup_url:
-        has_word_param = "word=substantive" in ai_lookup_url
-        has_lemma_param = "lemma=" in ai_lookup_url
-        has_si_param = "sentence_index=" in ai_lookup_url
-        has_chapter_id = f"/lookup/{args.chapter_id}" in ai_lookup_url
-        url_ok = has_word_param and has_chapter_id
+        parsed_lookup = urlsplit(ai_lookup_url)
+        lookup_params = parse_qs(parsed_lookup.query)
+        has_word_param = lookup_params.get("word") == ["substantive"]
+        has_lemma_param = lookup_params.get("lemma") == ["substantive"]
+        has_si_param = lookup_params.get("sentence_index") == ["0"]
+        has_chapter_id = parsed_lookup.path == f"/chapters/ai-assist/lookup/{args.chapter_id}"
+        lookup_success = captured["ai_lookup_status"] == 200
+        url_ok = has_word_param and has_lemma_param and has_si_param and has_chapter_id and lookup_success
         report(f"P0.3: AI lookup URL matches /lookup/{args.chapter_id}", has_chapter_id, ai_lookup_url)
         report(f"P0.3: AI lookup URL has word=substantive", has_word_param, ai_lookup_url)
-        report(f"P0.3: AI lookup URL has sentence_index", has_si_param, ai_lookup_url)
-        report("P0.3: AI lookup URL passes all checks", url_ok, ai_lookup_url)
+        report("P0.3: AI lookup URL has lemma=substantive", has_lemma_param, ai_lookup_url)
+        report("P0.3: AI lookup URL has sentence_index=0", has_si_param, ai_lookup_url)
+        report("P0.3: AI lookup returned 200", lookup_success, f"status={captured['ai_lookup_status']}")
+        report("P0.3: AI lookup passes all checks", url_ok, ai_lookup_url)
     else:
         report("P0.3: AI lookup request captured", False, "No /chapters/ai-assist/lookup/ request detected")
 
@@ -250,12 +290,15 @@ with sync_playwright() as p:
     # Step F: Check AI suggestions visible (P0.4)
     # ------------------------------------------------------------
     print("\n=== Step F: AI suggestions visible (P0.4) ===")
-    sidebar_text = page.evaluate("() => document.querySelector('#vocab-side-box')?.innerText || ''")
-    has_ai_label = "AI 建议" in sidebar_text
-    has_use_btn = "使用此释义" in sidebar_text
-    report("P0.4: AI 建议 label visible", has_ai_label)
-    report("P0.4: '使用此释义' button visible", has_use_btn)
-    report("P0.4: AI suggestions area", has_ai_label and has_use_btn)
+    suggestion_rows = vocab_suggestion_rows(page)
+    use_ai_btn = suggestion_rows.locator("button.ai-use-btn:visible").filter(
+        has_text=re.compile(r"^\s*使用此释义\s*$")
+    ).first
+    has_ai_label = suggestion_rows.count() > 0
+    has_use_btn = use_ai_btn.is_visible()
+    report("P0.4: AI label and expected meaning visible in one vocabulary row", has_ai_label)
+    report("P0.4: '使用此释义' button visible in that row", has_use_btn)
+    report("P0.4: Successful AI vocabulary suggestion", has_ai_label and has_use_btn)
 
     take_screenshot(page, "03-ai-suggestions.png")
 
@@ -263,7 +306,6 @@ with sync_playwright() as p:
     # Step G: Click AI suggestion and check form (P0.5)
     # ------------------------------------------------------------
     print("\n=== Step G: AI → AddSenseForm (P0.5) ===")
-    use_ai_btn = page.locator('button:has-text("使用此释义")').first
     if use_ai_btn.is_visible():
         use_ai_btn.click()
         page.wait_for_timeout(2000)
@@ -334,13 +376,6 @@ with sync_playwright() as p:
         report("P0.6: Dictionary plus button clickable", False, "No .dictionary-add-btn visible")
 
     # ------------------------------------------------------------
-    # Step I: Check no POST /senses/manual (P0.7)
-    # ------------------------------------------------------------
-    print("\n=== Step I: No sense creation (P0.7) ===")
-    report("P0.7: No POST /senses/manual detected", not senses_manual_posted,
-           "WARNING: A sense was saved!" if senses_manual_posted else "No sense saving detected (correct)")
-
-    # ------------------------------------------------------------
     # Step J: Narrow screen fallback (P1)
     # ------------------------------------------------------------
     print("\n=== Step J: Narrow screen 900px (P1) ===")
@@ -350,7 +385,13 @@ with sync_playwright() as p:
     sidebar_narrow = page.evaluate("""
         () => {
             const sb = document.querySelector('#vocab-side-box');
-            return sb ? sb.offsetParent !== null : false;
+            if (!sb) return false;
+            const style = window.getComputedStyle(sb);
+            const rect = sb.getBoundingClientRect();
+            return style.display !== 'none' && style.visibility !== 'hidden'
+                && rect.width > 0 && rect.height > 0
+                && rect.right > 0 && rect.bottom > 0
+                && rect.left < window.innerWidth && rect.top < window.innerHeight;
         }
     """)
     report("P1: Sidebar hidden at 900px", not sidebar_narrow,
@@ -377,6 +418,14 @@ with sync_playwright() as p:
                f"float={toolbar_info.get('float')}")
     else:
         report("P1: Toolbar exists", False, "#toolbar-box not found")
+
+    # ------------------------------------------------------------
+    # Check no POST /senses/manual after all interactions (P0.7)
+    # ------------------------------------------------------------
+    print("\n=== No sense creation (P0.7) ===")
+    senses_manual_posted = captured["senses_manual_posted"]
+    report("P0.7: No POST /senses/manual detected", not senses_manual_posted,
+           "WARNING: A sense creation request was issued!" if senses_manual_posted else "No sense saving detected (correct)")
 
     # ------------------------------------------------------------
     # Summary
