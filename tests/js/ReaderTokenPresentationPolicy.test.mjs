@@ -16,6 +16,25 @@ import {
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const textBlockSource = fs.readFileSync(path.join(root, 'resources/js/components/Text/TextBlockGroup.vue'), 'utf8');
+const textReaderSource = fs.readFileSync(path.join(root, 'resources/js/components/TextReader/TextReader.vue'), 'utf8');
+
+test('TextReader defaults to showing saved sentence translations on entry', () => {
+    assert.match(textReaderSource, /showAiTranslations:\s*true,/);
+    assert.match(textReaderSource, /:show-ai-translations="showAiTranslations"/);
+    assert.match(textBlockSource, /v-if="showAiTranslations && !word\.is_structure && isLastWordOfSentence\(wordIndex\) && getAiTranslation\(word\.sentence_index\)"/);
+});
+
+test('loading translations preserves the current visibility choice, including after first save', () => {
+    const start = textReaderSource.indexOf('loadAiAssistCurrent() {');
+    const end = textReaderSource.indexOf('\n            vocabularySidebarTest()', start);
+    assert.ok(start >= 0 && end > start);
+    const loadSource = textReaderSource.slice(start, end);
+    assert.match(loadSource, /this\.hasSavedAiAssist = data\.has_saved_assist;/);
+    assert.match(loadSource, /this\.aiSentenceTranslations = data\.sentence_translations \|\| \[\];/);
+    assert.doesNotMatch(loadSource, /this\.showAiTranslations\s*=/);
+    assert.match(textReaderSource, /toggleAiTranslations\(\) \{\s*this\.showAiTranslations = !this\.showAiTranslations;/);
+    assert.match(textReaderSource, /if \(!val && this\._aiDialogWasOpen\) \{[\s\S]*?this\.loadAiAssistCurrent\(\);/);
+});
 const interactiveTextStyles = fs.readFileSync(path.join(root, 'resources/sass/Text/InteractiveTextStyling.scss'), 'utf8');
 
 test('applies spaceless layout only to the established languages', () => {
