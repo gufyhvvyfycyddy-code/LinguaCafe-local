@@ -30,11 +30,11 @@
 |---|------|----------|
 | 1 | 点击 `substantive` 后右侧查词栏出现 | DOM 查询 `#vocab-side-box` 可见 |
 | 2 | Vuex 写入 `word`, `lemma`/`studyBase`, `chapterId`, `sentenceIndex` | `page.evaluate()` 读取 Vuex state |
-| 3 | AI lookup URL 正确 (`/chapters/ai-assist/lookup/{chapter-id}?word=...`) | Playwright Network 请求拦截 |
-| 4 | AI 建议在页面中显示（含 `AI 建议`、`实质性的`、`使用此释义` 文本） | DOM 文本检查 |
+| 3 | 本次点击的 AI lookup 路径、`word=substantive`、`lemma=substantive`、`sentence_index=0` 正确且 HTTP 200 | Playwright Network 请求与响应监听 |
+| 4 | 成功的词汇 AI 建议行可见：同一行包含精确 `AI` 标签、`实质性的` 释义及 `使用此释义` 按钮；加载、错误、词组或其他区域的文字不能替代 | Sidebar 内同一可见 DOM 行检查 |
 | 5 | 点击 AI "使用此释义"后 AddSenseForm 打开并预填 | DOM 查询 `.sense-form` 可见 |
 | 6 | 点击词典加号后 AddSenseForm 打开并预填 | DOM 查询 `.sense-form` 可见 |
-| 7 | 未出现 `POST /senses/manual` 请求 | Network 监听，确认无此请求 |
+| 7 | 全部交互结束后仍未出现 `POST /senses/manual` 请求 | 全程 Network 监听，最后读取结果 |
 
 ## P1 用例（建议通过）
 
@@ -83,7 +83,9 @@ python tools\smoke\text_reader_smoke_guard.py --base-url http://localhost:8000 -
 `--chapter-id` 会同时驱动：
 - 阅读页 URL：`{base-url}/chapters/read/{chapter-id}`
 - P0.2 Vuex 断言：`chapterId` 必须等于 `--chapter-id`
-- P0.3 AI lookup URL 断言：必须匹配 `/chapters/ai-assist/lookup/{chapter-id}?word=...`
+- P0.3 AI lookup URL 断言：必须匹配 `/chapters/ai-assist/lookup/{chapter-id}` 及相应查询参数，并收到 HTTP 200
+
+隔离验收可指定 `--screenshot-dir <run-owned-directory> --local-only`；前者避免写入共享截图目录，后者仅允许指定 loopback base URL 的同源浏览器网络请求。
 
 ### Lab-4 教训：禁止为了 smoke 修改数据库归属
 
@@ -110,7 +112,7 @@ smoke guard 的全部意义就是只读验证。任何为了让 smoke 通过而�
 2. 导航到 `/chapters/read/5`
 3. 点击 `substantive` 单词
 4. 确认右侧查词栏出现
-5. 确认 AI 建议区域显示 `AI 建议`、`adj`、`实质性的`、`使用此释义`
+5. 确认 AI 建议区域的同一成功词汇行显示 `AI`、`adj`、`实质性的`、`使用此释义`，而非加载或错误提示
 6. 点击"使用此释义"，确认添加释义表单打开，词性和中文释义已预填
 7. 关闭表单
 8. 展开词典结果，点击一个词典加号，确认表单预填

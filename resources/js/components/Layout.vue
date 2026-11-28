@@ -246,6 +246,7 @@
             }
         },
         mounted() {
+            if (!this.$props._userEmail) return;
             // load default and selected font types into the dom
             var fontTypeService = new FontTypeService(this.selectedLanguage, () => {
                 fontTypeService.loadSelectedFontTypeIntoDom();
