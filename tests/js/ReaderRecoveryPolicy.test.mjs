@@ -167,6 +167,57 @@ test('production Reader restores canonical continuity and persists only after re
     assert.doesNotMatch(reader, /linguacafe-reading-(progress|continuity)/);
 });
 
+test('a reading position is confirmed only by its matching server acknowledgement; ordinary failures are visible', async () => {
+    const reader = fs.readFileSync('resources/js/components/TextReader/TextReader.vue', 'utf8');
+    const start = reader.indexOf('            writePendingReadingContinuityPosition() {');
+    const end = reader.indexOf('            setReaderNotice(', start);
+    assert.ok(start >= 0 && end > start);
+    const method = reader.slice(start, end).trim().replace(/,$/, '');
+    const exercise = async (reply, rejected = false, index = 7) => {
+        const notices = [];
+        const calls = [];
+        const axios = {
+            put: (url, payload) => {
+                calls.push([url, payload]);
+                return rejected ? Promise.reject(reply) : Promise.resolve({ data: reply });
+            },
+        };
+        const methods = new Function('axios', 'buildReadingProgressRequest', 'return ({' + method + '})')(
+            axios, buildReadingProgressRequest,
+        );
+        const vm = {
+            ...methods,
+            chapterId: 42,
+            readingContinuitySourceRevision: 'rev-2',
+            readingContinuityLastSavedIndex: 2,
+            readingContinuityPendingIndex: index,
+            readingContinuityInFlightIndex: null,
+            readingContinuityWriteInFlight: false,
+            setReaderNotice: (text, color) => notices.push({ text, color }),
+        };
+        vm.writePendingReadingContinuityPosition();
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(calls, [['/chapters/42/reading-progress', {source_revision: 'rev-2', canonical_token_index: index}]]);
+        assert.equal(vm.readingContinuityWriteInFlight, false);
+        return { vm, notices };
+    };
+    const ok = await exercise({source_revision: 'rev-2', canonical_token_index: 7});
+    assert.equal(ok.vm.readingContinuityLastSavedIndex, 7);
+    assert.deepEqual(ok.notices, []);
+    for (const [reply, rejected, index] of [
+        [{response: {status: 503, data: {}}}, true, 7],
+        [{source_revision: 'rev-2', canonical_token_index: 8}, false, 7],
+        [{source_revision: 'rev-1', canonical_token_index: 7}, false, 7],
+        [{source_revision: 'rev-2', canonical_token_index: null}, false, 0],
+    ]) {
+        const result = await exercise(reply, rejected, index);
+        assert.equal(result.vm.readingContinuityLastSavedIndex, 2);
+        assert.equal(result.notices.length, 1);
+        assert.equal(result.notices[0].color, 'warning');
+        assert.match(result.notices[0].text, /本次阅读位置未获服务器确认/);
+    }
+});
+
 test('server-issued reading-session id is stored only as a chapter recovery pointer', () => {
     const storage = memoryStorage();
     assert.equal(loadReadingSessionRecoveryId(42, storage), '');

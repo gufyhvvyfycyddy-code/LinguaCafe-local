@@ -830,14 +830,21 @@
                 if (!payload || !this.chapterId) return;
 
                 const sourceRevision = this.readingContinuitySourceRevision;
+                const warnUnconfirmed = () => {
+                    if (!this._isBeingDestroyed && !this._isDestroyed) {
+                        this.setReaderNotice('本次阅读位置未获服务器确认，离开后可能回到上一次已保存的位置。请恢复网络后重新滚动。', 'warning');
+                    }
+                };
                 this.readingContinuityInFlightIndex = canonicalTokenIndex;
                 this.readingContinuityWriteInFlight = true;
                 axios.put('/chapters/' + this.chapterId + '/reading-progress', payload)
                     .then((response) => {
                         const data = response.data || {};
                         if (data.source_revision === sourceRevision
-                            && Number(data.canonical_token_index) === canonicalTokenIndex) {
+                            && data.canonical_token_index === canonicalTokenIndex) {
                             this.readingContinuityLastSavedIndex = canonicalTokenIndex;
+                        } else {
+                            warnUnconfirmed();
                         }
                     })
                     .catch((error) => {
@@ -852,6 +859,8 @@
                             this.readingContinuityPendingIndex = null;
                             this.detachReadingContinuityListeners();
                             this.setReaderNotice('当前阅读位置无法映射到文章的稳定词位置。已停止保存阅读位置，请刷新本章后重试。', 'warning');
+                        } else {
+                            warnUnconfirmed();
                         }
                     })
                     .finally(() => {
