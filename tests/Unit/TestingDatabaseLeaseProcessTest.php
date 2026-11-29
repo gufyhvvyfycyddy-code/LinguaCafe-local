@@ -896,6 +896,47 @@ PHP;
         }
     }
 
+    public function test_windows_pab_parent_ctrl_break_reports_cancellation_not_unknown_child_exit(): void
+    {
+        if (PHP_OS_FAMILY !== 'Windows'
+            || ! function_exists('sapi_windows_generate_ctrl_event')
+            || ! defined('PHP_WINDOWS_EVENT_CTRL_BREAK')
+        ) {
+            $this->markTestSkipped('Windows console control-event API is unavailable.');
+        }
+
+        $parentCode = <<<'PHP'
+require 'tests/Support/run-pab-r3-browser-acceptance.php';
+$cancelled = installPabR3BrowserAcceptanceCancellationProbe();
+try {
+    $childCode = 'echo "CHILD_READY", PHP_EOL; fflush(STDOUT); usleep(4000000); exit(17);';
+    exit(runPabR3BrowserAcceptanceChild([PHP_BINARY, '-r', $childCode], getenv(), getcwd(), $cancelled));
+} catch (PabR3BrowserAcceptanceFailure $error) {
+    echo $error->machineCode, PHP_EOL;
+    fflush(STDOUT);
+    exit($error->exitCode);
+}
+PHP;
+        $entry = $this->startProcess(
+            [PHP_BINARY, '-r', $parentCode],
+            options: ['create_process_group' => true],
+        );
+
+        try {
+            $this->assertSame('CHILD_READY', $this->readLine($entry['pipes'][1], 10));
+            $status = proc_get_status($entry['process']);
+            $this->assertTrue($status['running']);
+            $this->assertTrue(sapi_windows_generate_ctrl_event(PHP_WINDOWS_EVENT_CTRL_BREAK, $status['pid']));
+            $this->assertSame('PAB_R3_CANCELLED', $this->readLine($entry['pipes'][1], 10));
+            $result = $this->finishProcess($entry, 10.0);
+            $entry = null;
+            $this->assertFalse($result['timed_out']);
+            $this->assertSame(130, $result['exit_code']);
+        } finally {
+            $this->terminateProcess($entry);
+        }
+    }
+
     public function test_inheritance_rejects_protocol_mismatch_even_with_a_valid_random_token(): void
     {
         $base = $this->temporaryDirectory('lease-protocol-');

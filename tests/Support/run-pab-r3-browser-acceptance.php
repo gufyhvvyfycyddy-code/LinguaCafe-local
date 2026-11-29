@@ -584,13 +584,18 @@ function runPabR3BrowserAcceptanceChild(
         1 => ['file', 'php://stdout', 'w'],
         2 => ['file', 'php://stderr', 'w'],
     ];
+    $processOptions = ['bypass_shell' => true];
+    if (PHP_OS_FAMILY === 'Windows') {
+        // The wrapper owns cancellation; its Ctrl-Break must not race the child exit.
+        $processOptions['create_process_group'] = true;
+    }
     $child = @proc_open(
         $prepared['command'],
         $descriptors,
         $pipes,
         $prepared['working_directory'],
         $environment,
-        ['bypass_shell' => true],
+        $processOptions,
     );
     if (! is_resource($child)) {
         throw new PabR3BrowserAcceptanceFailure(
