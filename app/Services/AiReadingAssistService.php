@@ -275,6 +275,11 @@ class AiReadingAssistService
             $matched = ($surface === $wordLower) || ($surface === $lemmaLower)
                 || ($suggestedLemma === $wordLower) || ($suggestedLemma === $lemmaLower);
             if ($matched) {
+                // V2 matched senses belong to occurrence verification, not the legacy create-sense flow.
+                if ($record->schema_version === AiReadingAssistV2Service::SCHEMA_VERSION
+                    && ($vi['result'] ?? null) === 'matched_existing') {
+                    continue;
+                }
                 $vocabSuggestions[] = [
                     'surface' => $vi['surface'] ?? '',
                     'suggested_lemma' => $vi['suggested_lemma'] ?? '',

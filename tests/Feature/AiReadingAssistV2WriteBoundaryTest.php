@@ -209,6 +209,59 @@ class AiReadingAssistV2WriteBoundaryTest extends TestCase
         $this->assertTrue($this->snapshotService->matches($card->fresh(), $snapshot));
     }
 
+    public function test_legacy_lookup_only_offers_new_v2_senses_for_creation(): void
+    {
+        $sense = $this->makeSense('lookup');
+        $this->cardService->ensureSenseCard($sense);
+        $this->catalog = V2Harness::catalog(2, [0 => [(int) $sense->id]], true);
+        $this->app->instance(AiReadingAssistV2Service::class, $this->service);
+        [$package, $payload] = $this->packageAndPayload('new_sense');
+        $payload['word_results'][0]['result'] = 'matched_existing';
+        $payload['word_results'][0]['matched_word_sense_id'] = (int) $sense->id;
+        $payload['word_results'][0]['new_sense'] = null;
+
+        $this->assertTrue($this->confirm($package, $payload, false)['success']);
+        $before = $this->businessCounts();
+        $chapterId = V2Harness::CHAPTER_ID;
+        $lookup = '/chapters/ai-assist/lookup/'.$chapterId.'?sentence_index=0&';
+
+        $this->actingAs($this->user)
+            ->getJson($lookup.'word=word0&lemma=lemma0')
+            ->assertOk()
+            ->assertJsonPath('vocabulary_suggestions', [])
+            ->assertJsonPath('phrase_suggestions', []);
+
+        $this->actingAs($this->user)
+            ->getJson($lookup.'word=word1&lemma=lemma1')
+            ->assertOk()
+            ->assertJsonCount(1, 'vocabulary_suggestions')
+            ->assertJsonPath('vocabulary_suggestions.0.meaning_zh', '新义');
+
+        $this->actingAs($this->user)
+            ->getJson($lookup.'word=light&lemma=light')
+            ->assertOk()
+            ->assertJsonPath('vocabulary_suggestions', [])
+            ->assertJsonPath('phrase_suggestions.0.phrase', 'in light');
+
+        $this->actingAs($this->user)
+            ->getJson('/chapters/ai-assist/current/'.$chapterId)
+            ->assertOk()
+            ->assertJsonPath('assist_stale', false)
+            ->assertJsonPath('verification_items.0.result', 'matched_existing')
+            ->assertJsonPath('verification_items.0.matched_word_sense_id', (int) $sense->id)
+            ->assertJsonPath('verification_items.1.result', 'new_sense');
+
+        $this->catalog['source_revision'] = 'sha256:changed-lookup-source';
+        $this->actingAs($this->user)
+            ->getJson($lookup.'word=word1&lemma=lemma1')
+            ->assertOk()
+            ->assertJsonPath('assist_stale', true)
+            ->assertJsonPath('vocabulary_suggestions', [])
+            ->assertJsonPath('phrase_suggestions', []);
+
+        $this->assertSame($before, $this->businessCounts());
+    }
+
     public function test_high_matched_existing_requires_explicit_trust_ai_opt_in(): void
     {
         $sense = $this->makeSense('trust-off');
