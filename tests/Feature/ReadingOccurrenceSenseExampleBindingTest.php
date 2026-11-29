@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Models\Book;
 use App\Models\Chapter;
 use App\Models\ChapterAiReadingAssist;
+use App\Models\EncounteredWord;
 use App\Models\ReadingOccurrenceSenseEvidence;
 use App\Models\ReviewCard;
 use App\Models\ReviewLog;
@@ -18,6 +19,8 @@ use App\Services\ReadingUnfamiliarTargetService;
 use App\Services\ReviewCardFsrsSnapshotService;
 use App\Services\ReviewCardService;
 use App\Services\WordSenseExamplePoolService;
+use App\Services\AiReadingAssistV2Service;
+use App\Services\AiReadingAssistService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
@@ -61,6 +64,126 @@ class ReadingOccurrenceSenseExampleBindingTest extends TestCase
         $this->snapshotService = app(ReviewCardFsrsSnapshotService::class);
         $this->poolService = app(WordSenseExamplePoolService::class);
     }
+
+
+    public function test_v2_trust_ai_old_real_manifest_rejects_source_revision_without_business_or_fsrs_writes(): void
+    {
+        $sense = $this->createSense('bank-v2-source-stale', 'bank', '银行');
+        $card = $this->cardService->ensureSenseCard($sense)->fresh();
+        $beforeFsrs = $this->snapshotService->capture($card);
+        $v2 = app(AiReadingAssistV2Service::class);
+        [$package, $payload] = $this->realV2PackageAndPayload($v2);
+        $oldRevision = $package['source_revision'];
+
+        $this->chapter->setProcessedText([
+            $this->token(0, 'The', 'the', 'determiner', true),
+            $this->token(1, 'bank', 'bank', 'noun', true),
+            $this->token(2, 'closed.', 'close', 'verb', false),
+        ]);
+        $this->chapter->raw_text = 'The bank closed.';
+        $this->chapter->save();
+
+        $current = $this->catalogService->build($this->user->id, 'english', $this->chapter->id);
+        $this->assertNotSame($oldRevision, $current['source_revision']);
+        $before = $this->v2BusinessCounts();
+
+        $result = $v2->confirmImport(
+            $this->user->id,
+            'english',
+            $this->chapter->id,
+            [$this->realV2ImportPart($package, $payload)],
+            true,
+        );
+
+        $this->assertFalse($result['success']);
+        $this->assertSame(AiReadingAssistV2Service::ERROR_STALE_SOURCE, $result['error_code']);
+        $this->assertSame($before, $this->v2BusinessCounts());
+        $this->assertTrue($this->snapshotService->matches($card->fresh(), $beforeFsrs));
+    }
+
+    public function test_v2_trust_ai_same_id_meaning_edit_preserves_translation_hides_verification_and_keeps_history_noncurrent(): void
+    {
+        $sense = $this->createSense('bank-v2-meaning-stale', 'bank', '银行');
+        $card = $this->cardService->ensureSenseCard($sense)->fresh();
+        $v2 = app(AiReadingAssistV2Service::class);
+        [$package, $payload] = $this->realV2PackageAndPayload($v2);
+        $beforeImport = $this->v2BusinessCounts();
+        $beforeImportFsrs = $this->snapshotService->capture($card);
+
+        $result = $v2->confirmImport(
+            $this->user->id,
+            'english',
+            $this->chapter->id,
+            [$this->realV2ImportPart($package, $payload)],
+            true,
+        );
+        $this->assertTrue($result['success']);
+        $this->assertSame(array_replace($beforeImport, [
+            'assist' => $beforeImport['assist'] + 1,
+            'evidence' => $beforeImport['evidence'] + 1,
+            'occurrence' => $beforeImport['occurrence'] + 1,
+        ]), $this->v2BusinessCounts());
+        $this->assertTrue($this->snapshotService->matches($card->fresh(), $beforeImportFsrs));
+
+        $record = ChapterAiReadingAssist::query()
+            ->where('user_id', $this->user->id)
+            ->where('language', 'english')
+            ->where('chapter_id', $this->chapter->id)
+            ->firstOrFail();
+        $evidence = ReadingOccurrenceSenseEvidence::query()
+            ->where('user_id', $this->user->id)
+            ->where('language_id', 'english')
+            ->where('chapter_id', $this->chapter->id)
+            ->firstOrFail();
+        $savedTranslation = $record->sentence_translations;
+        $savedSourceRevision = $record->source_revision;
+        $savedEvidence = $evidence->only([
+            'source_revision', 'occurrence_id', 'word_sense_id', 'resolution_source',
+            'ai_package_id', 'ai_payload_hash', 'provenance',
+        ]);
+        $before = $this->v2BusinessCounts();
+        $beforeFsrs = $this->snapshotService->capture($card->fresh());
+        $beforeLogs = ReviewLog::count();
+
+        $this->assertSame('银行重新开门了。', $savedTranslation[0]['translation_zh']);
+        $this->assertSame(ReadingOccurrenceSenseEvidence::SOURCE_TRUST_AI, $evidence->resolution_source);
+
+        $sense->forceFill([
+            'sense_zh' => '河岸',
+            'sense_en' => 'river bank',
+        ])->save();
+
+        $current = app(AiReadingAssistService::class)->getCurrentAssist(
+            $this->user->id,
+            'english',
+            $this->chapter->id,
+        );
+        $this->assertTrue($current['has_saved_assist']);
+        $this->assertSame($savedTranslation, $current['sentence_translations']);
+        $this->assertTrue($current['assist_stale']);
+        $this->assertFalse($current['source_stale']);
+        $this->assertSame([], $current['verification_items']);
+
+        $history = $this->evidenceService->listForChapter(
+            $this->user->id,
+            'english',
+            $this->chapter->id,
+        );
+        $this->assertSame(1, $history['total']);
+        $historical = collect($history['items'])->firstWhere('occurrence_id', $evidence->occurrence_id);
+        $this->assertNotNull($historical);
+        $this->assertSame(ReadingOccurrenceSenseEvidence::SOURCE_TRUST_AI, $historical['resolution_source']);
+        $this->assertSame($sense->id, $historical['word_sense_id']);
+        $this->assertFalse($historical['binding_current']);
+
+        $this->assertSame($savedTranslation, $record->fresh()->sentence_translations);
+        $this->assertSame($savedSourceRevision, $record->fresh()->source_revision);
+        $this->assertSame($savedEvidence, $evidence->fresh()->only(array_keys($savedEvidence)));
+        $this->assertSame($before, $this->v2BusinessCounts());
+        $this->assertSame($beforeLogs, ReviewLog::count());
+        $this->assertTrue($this->snapshotService->matches($card->fresh(), $beforeFsrs));
+    }
+
 
     public function test_authoritative_user_match_projects_one_real_source_and_moves_the_same_row_on_correction(): void
     {
@@ -662,6 +785,80 @@ class ReadingOccurrenceSenseExampleBindingTest extends TestCase
         $this->assertSame($sourceId, $this->readingSource()->id);
         $this->assertSame('The bank reopened.', $this->readingSource()->sentence_en);
         $this->assertSame(0, ReviewLog::count());
+    }
+
+
+    private function v2BusinessCounts(): array
+    {
+        return [
+            'assist' => ChapterAiReadingAssist::count(),
+            'evidence' => ReadingOccurrenceSenseEvidence::count(),
+            'sense' => WordSense::count(),
+            'card' => ReviewCard::count(),
+            'log' => ReviewLog::count(),
+            'encountered' => EncounteredWord::count(),
+            'occurrence' => WordSenseOccurrence::count(),
+        ];
+    }
+
+    private function realV2PackageAndPayload(AiReadingAssistV2Service $service): array
+    {
+        $built = $service->buildSourcePackages($this->user->id, 'english', $this->chapter->id);
+        $this->assertTrue($built['success']);
+        $this->assertSame(1, $built['package_count']);
+        $this->assertSame(1, $built['target_count']);
+        $package = $built['packages'][0];
+        $source = $package['source_payload'];
+        $this->assertCount(1, $source['word_targets']);
+        $this->assertSame('bank', $source['word_targets'][0]['lemma']);
+        $wordResults = [];
+
+        foreach ($source['word_targets'] as $target) {
+            $candidate = $target['candidate_word_senses'][0] ?? null;
+            $this->assertIsArray($candidate);
+            $wordResults[] = [
+                'occurrence_id' => $target['occurrence_id'],
+                'surface' => $target['surface'],
+                'lemma' => $target['lemma'],
+                'pos' => $target['pos'],
+                'sentence_index' => $target['sentence_index'],
+                'source_sentence' => $target['source_sentence'],
+                'result' => 'matched_existing',
+                'matched_word_sense_id' => (int) $candidate['word_sense_id'],
+                'new_sense' => null,
+                'confidence' => 'high',
+                'reason' => 'Real catalog trust regression.',
+            ];
+        }
+
+        $translations = [];
+        foreach ($source['sentences'] as $sentence) {
+            $translations[] = [
+                'sentence_index' => $sentence['sentence_index'],
+                'source_text' => $sentence['source_text'],
+                'translation_zh' => '银行重新开门了。',
+            ];
+        }
+
+        return [$package, [
+            'schema_version' => AiReadingAssistV2Service::SCHEMA_VERSION,
+            'package_id' => $source['package_id'],
+            'part_index' => $source['part']['part_index'],
+            'part_count' => $source['part']['part_count'],
+            'source_revision' => $source['source']['source_revision'],
+            'sentence_translations' => $translations,
+            'word_results' => $wordResults,
+            'phrase_results' => [],
+            'warnings' => [],
+        ]];
+    }
+
+    private function realV2ImportPart(array $package, array $payload): array
+    {
+        return [
+            'manifest_token' => $package['manifest_token'],
+            'ai_text' => json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR),
+        ];
     }
 
     private function bankTarget(): array
