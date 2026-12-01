@@ -54,7 +54,12 @@ if ($appEnv === 'testing') {
             leaseBaseDirectory: $leaseBaseDirectory,
         );
     } catch (TestingDatabaseLeaseException $error) {
-        fwrite(STDERR, "[testing-db-lease] LEASE_ACQUIRE_FAILED code={$error->machineCode}\n");
+        $message = "[testing-db-lease] LEASE_ACQUIRE_FAILED code={$error->machineCode}";
+        if (defined('STDERR')) {
+            fwrite(STDERR, $message."\n");
+        } else {
+            error_log($message);
+        }
         throw new RuntimeException('Testing database lease acquisition failed.', 0, $error);
     }
 

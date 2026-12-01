@@ -732,6 +732,18 @@ function installPabR3BrowserAcceptanceCancellationProbe(): Closure
     };
 }
 
+function acquirePabR3BrowserAcceptanceLease(string $projectRoot, string $label, int $waitMs): TestingDatabaseLease
+{
+    $leaseBaseDirectory = trim((string) (getenv(TestingDatabaseLease::BASE_DIRECTORY_ENV) ?: ''));
+
+    return TestingDatabaseLease::acquireOrInheritForProject(
+        $projectRoot,
+        label: $label,
+        waitMs: $waitMs,
+        leaseBaseDirectory: $leaseBaseDirectory !== '' ? $leaseBaseDirectory : null,
+    );
+}
+
 function runPabR3BrowserAcceptanceCli(array $arguments): int
 {
     try {
@@ -788,7 +800,7 @@ function runPabR3BrowserAcceptanceCli(array $arguments): int
     };
 
     $harness = new PabR3BrowserAcceptanceHarness(
-        acquireLease: static fn () => TestingDatabaseLease::acquireOrInheritForProject(
+        acquireLease: static fn () => acquirePabR3BrowserAcceptanceLease(
             $projectRoot,
             label: $options['label'],
             waitMs: $options['wait_ms'],

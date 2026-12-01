@@ -677,6 +677,122 @@ PHP;
         }
     }
 
+    public function test_pab_acquisition_inherits_runner_lease_at_configured_base(): void
+    {
+        $base = $this->temporaryDirectory('lease-pab-shared-base-');
+        $defaultBase = $this->temporaryDirectory('lease-pab-default-base-');
+        $environment = $this->environmentWithoutInheritance('testing');
+        $environment[TestingDatabaseLease::BASE_DIRECTORY_ENV] = $base;
+        $environment['LINGUACAFE_TEST_DB_LEASE_DATABASE_ID_OVERRIDE'] = 'pab-lease-'.bin2hex(random_bytes(8));
+        $environment['TEMP'] = $defaultBase;
+        $environment['TMP'] = $defaultBase;
+        $environment['TMPDIR'] = $defaultBase;
+        $childCode = <<<'PHP'
+require 'tests/Support/run-pab-r3-browser-acceptance.php';
+if (realpath(sys_get_temp_dir()) !== realpath(getenv('TEMP'))) {
+    exit(2);
+}
+$lease = acquirePabR3BrowserAcceptanceLease(getcwd(), 'pab-shared-base-child', 0);
+try {
+    echo $lease->isInherited() && ! $lease->ownsOsLock() ? 'INHERITED' : 'NEW_OWNER';
+} finally {
+    $lease->release();
+}
+PHP;
+
+        try {
+            $result = $this->runProcess([
+                PHP_BINARY,
+                $this->runner,
+                '--label=pab-shared-base-parent',
+                '--',
+                PHP_BINARY,
+                '-r',
+                $childCode,
+            ], $environment);
+
+            $this->assertSame(0, $result['exit_code'], $result['stderr']);
+            $this->assertSame('INHERITED', trim($result['stdout']));
+            $this->assertSame(['.', '..'], scandir($defaultBase));
+        } finally {
+            $this->removeDirectory($defaultBase);
+            $this->removeDirectory($base);
+        }
+    }
+
+    public function test_bootstrap_http_failure_preserves_lease_machine_code_without_stderr_constant(): void
+    {
+        $base = $this->temporaryDirectory('lease-bootstrap-http-');
+        $router = $base.'/router.php';
+        $routerCode = <<<'PHP'
+<?php
+ini_set('error_log', __DIR__.'/php-errors.log');
+ini_set('log_errors', '1');
+try {
+    require %s;
+    echo 'UNEXPECTED_LEASE_SUCCESS';
+} catch (RuntimeException $error) {
+    $previous = $error->getPrevious();
+    http_response_code(503);
+    echo PHP_SAPI, '|', defined('STDERR') ? 'stderr' : 'no-stderr', '|',
+        $previous instanceof Tests\Support\TestingDatabaseLeaseException ? $previous->machineCode : 'WRONG_EXCEPTION';
+}
+PHP;
+
+        $entry = null;
+        try {
+            $this->assertNotFalse(file_put_contents(
+                $router,
+                sprintf($routerCode, var_export($this->root.'/tests/bootstrap.php', true)),
+            ));
+            $reservation = stream_socket_server('tcp://127.0.0.1:0');
+            $this->assertIsResource($reservation);
+            $address = stream_socket_get_name($reservation, false);
+            fclose($reservation);
+            $this->assertIsString($address);
+
+            $environment = $this->environmentWithoutInheritance('testing');
+            $environment[TestingDatabaseLease::BASE_DIRECTORY_ENV] = $base;
+            $environment['LINGUACAFE_TEST_DB_LEASE_DATABASE_ID_OVERRIDE'] = 'invalid identity!';
+            unset($environment['PHP_CLI_SERVER_WORKERS']);
+            $entry = $this->startProcess([PHP_BINARY, '-S', $address, '-t', $base, $router], $environment);
+
+            $response = '';
+            $deadline = hrtime(true) + 5_000_000_000;
+            do {
+                $connection = @stream_socket_client('tcp://'.$address, $errorCode, $errorMessage, 0.1);
+                if (is_resource($connection)) {
+                    try {
+                        stream_set_timeout($connection, 5);
+                        fwrite($connection, "GET / HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+                        $response = stream_get_contents($connection, 8192);
+                    } finally {
+                        fclose($connection);
+                    }
+                    break;
+                }
+                usleep(25_000);
+            } while (hrtime(true) < $deadline);
+
+            proc_terminate($entry['process']);
+            $result = $this->finishProcess($entry, 5.0);
+            $entry = null;
+            $this->assertFalse($result['timed_out']);
+            $this->assertIsString($response);
+            $this->assertStringContainsString('503 Service Unavailable', $response);
+            $this->assertStringContainsString('cli-server|no-stderr|LEASE_DATABASE_IDENTIFIER_INVALID', $response);
+            $this->assertFileExists($base.'/php-errors.log');
+            $this->assertStringContainsString(
+                'LEASE_ACQUIRE_FAILED code=LEASE_DATABASE_IDENTIFIER_INVALID',
+                file_get_contents($base.'/php-errors.log'),
+            );
+            $this->assertFalse(@stream_socket_client('tcp://'.$address, $errorCode, $errorMessage, 0.1));
+        } finally {
+            $this->terminateProcess($entry);
+            $this->removeDirectory($base);
+        }
+    }
+
     public function test_two_independent_runners_contend_on_configured_shared_base_directory(): void
     {
         $base = $this->temporaryDirectory('lease-runner-contention-');
