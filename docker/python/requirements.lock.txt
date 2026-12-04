@@ -30,7 +30,7 @@ Jinja2==3.1.6
 joblib==1.5.3
 lemminflect==0.2.3
 lxml==6.1.2
-lxml_html_clean==0.4.5
+lxml_html_clean==0.4.7
 markdown-it-py==4.2.0
 MarkupSafe==3.0.3
 mdurl==0.1.2
